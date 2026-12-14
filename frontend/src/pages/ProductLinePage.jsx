@@ -201,6 +201,9 @@ function ProductCard({ item, added, onAdd }) {
       : (STOCK[item.stock_status] || STOCK.coming_soon)
   const canBuy  = isDigital || item.stock_status === 'in_stock'
   const soldOut = !isDigital && item.stock_status === 'out_of_stock'
+  // Per-product capability, never inferred from the category — a ring has sizes,
+  // a scarf doesn't, both are accessories.
+  const hasSizes = (item.variants || []).length > 0
   // Shared helper — the digital-is-GHS-worldwide rule lives in utils/price.js
   // so this page, the detail page and the cart cannot drift from each other or
   // from the server-side charge handler.
@@ -280,6 +283,20 @@ function ProductCard({ item, added, onAdd }) {
           {item.description}
         </p>
 
+        {/* A product with sizes can't be added from here — there's no picker on
+            a card, and silently choosing a size for someone is how you ship the
+            wrong one. So it becomes a link to the detail page, where the picker
+            lives. Products WITHOUT sizes keep one-click add-to-cart, so a
+            returning makeup buyer still needn't take two steps. */}
+        {canBuy && hasSizes ? (
+          <Link
+            to={`/product/${item.slug}`}
+            className="btn btn-gold"
+            style={{ marginTop: '0.9rem', width: '100%', justifyContent: 'center' }}
+          >
+            Select Size <ArrowIcon />
+          </Link>
+        ) : (
         <button
           onClick={() => canBuy && onAdd()}
           disabled={!canBuy}
@@ -307,6 +324,7 @@ function ProductCard({ item, added, onAdd }) {
             ? (item.stock_status === 'coming_soon' ? 'Coming Soon' : 'Out of Stock')
             : added ? '✓ Added' : <>Add to Cart <ArrowIcon /></>}
         </button>
+        )}
       </div>
     </div>
   )

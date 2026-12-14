@@ -216,7 +216,7 @@ export default function MyOrdersPage() {
                         <div style={{ borderTop: '1px solid var(--hair)', paddingTop: '0.7rem' }}>
                           {o.items.map((it, idx) => (
                             <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', fontFamily: 'var(--sans)', fontSize: '0.8rem', color: 'var(--taupe)', marginBottom: '0.25rem' }}>
-                              <span>{it.name} ×{it.quantity}</span>
+                              <span>{it.display_name || it.name} ×{it.quantity}</span>
                               <span>{it.price}</span>
                             </div>
                           ))}

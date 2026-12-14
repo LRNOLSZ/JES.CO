@@ -20,7 +20,7 @@ from jesrestudio_backend.email_backends import send_branded_email
 from core.views import get_client_ip
 
 from .models import (
-    DeliveryZone, DigitalEntitlement, ProductItem, Order, OrderItem,
+    DeliveryZone, DigitalEntitlement, ProductItem, ProductVariant, Order, OrderItem,
     ShopAccessToken, ShopSession,
 )
 from .serializers import (
@@ -50,6 +50,10 @@ class _Line(NamedTuple):
     qty:        int
     unit_price: Decimal
     currency:   str   # 'GHS' | 'USD'
+    # Which size, when the product tracks stock per size. Affects WHICH stock
+    # row is decremented and what gets snapshotted onto the order — never the
+    # price, because variants deliberately carry no price override.
+    variant:    'ProductVariant | None' = None
 
     @property
     def line_total(self):
@@ -98,13 +102,22 @@ def _account_url():
 
 
 def _decrement_stock(items_meta):
-    """Atomically reduces ProductItem.quantity for a confirmed sale. Clamps at 0, never goes negative.
-    Returns a list of (name, requested, available) for any item that couldn't be fully covered —
-    the sale still happens (payment is already captured by the time this runs), this is just
-    reported to the admin so a real shortfall doesn't go unnoticed."""
+    """Atomically reduces stock for a confirmed sale. Clamps at 0, never goes negative.
+
+    Each item may carry a `variant_id`. When it does, the SIZE's stock is what
+    gets reduced and the product's own `quantity` is then re-derived as the sum
+    of its sizes — otherwise selling a size would leave the product-level total
+    untouched and the shop would keep advertising stock that's gone.
+
+    Returns a list of (name, requested, available) for any item that couldn't be
+    fully covered — the sale still happens (payment is already captured by the
+    time this runs), this is just reported to the admin so a real shortfall
+    doesn't go unnoticed.
+    """
     shortages = []
     for item in items_meta:
         product_id = item.get('id')
+        variant_id = item.get('variant_id')
         qty = item.get('quantity', 1)
         if not product_id:
             continue
@@ -112,6 +125,22 @@ def _decrement_stock(items_meta):
             product = ProductItem.objects.get(pk=product_id)
         except ProductItem.DoesNotExist:
             continue
+
+        if variant_id:
+            variant = ProductVariant.objects.filter(pk=variant_id, product_id=product_id).first()
+            if not variant:
+                continue
+            if variant.quantity < qty:
+                shortages.append((f'{product.name} — {variant.label}', qty, variant.quantity))
+            ProductVariant.objects.filter(pk=variant_id).update(
+                quantity=Greatest(F('quantity') - qty, 0)
+            )
+            # Re-derives the parent's quantity AND stock_status (preserving a
+            # manual 'coming_soon'), so the product flips to out_of_stock only
+            # once every size is gone.
+            product.recalculate_variant_stock()
+            continue
+
         if product.quantity < qty:
             shortages.append((product.name, qty, product.quantity))
         updated = ProductItem.objects.filter(pk=product_id).update(
@@ -126,7 +155,9 @@ def _decrement_stock(items_meta):
 
 
 def _build_receipt_message(order):
-    lines = [f'{i.name} x{i.quantity} — {i.price}' for i in order.items.all()]
+    # display_name, not name — a receipt that omits the size leaves the customer
+    # unable to check they were sent the right one.
+    lines = [f'{i.display_name} x{i.quantity} — {i.price}' for i in order.items.all()]
     if order.delivery_zone:
         currency = 'GHS' if order.delivery_zone.country == 'ghana' else 'USD'
         lines.append(f'Delivery — {order.delivery_zone.location_name} — {currency} {order.delivery_fee}')
@@ -144,10 +175,10 @@ class ProductItemListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        # prefetch_related because ProductItemSerializer now nests `images`.
-        # Without it this is one extra query per product — invisible at 3
-        # products, a real cost once the fashion catalogue fills out.
-        qs = ProductItem.objects.filter(is_active=True).prefetch_related('images')
+        # prefetch_related because ProductItemSerializer nests `images` and
+        # `variants`. Without it each is one extra query per product — invisible
+        # at 3 products, a real cost once the fashion catalogue fills out.
+        qs = ProductItem.objects.filter(is_active=True).prefetch_related('images', 'variants')
         category = request.query_params.get('category')
         if category:
             qs = qs.filter(category=category)
@@ -162,7 +193,7 @@ class ProductItemDetailView(APIView):
     def get(self, request, pk):
         item = (ProductItem.objects
                 .filter(pk=pk, is_active=True)
-                .prefetch_related('images')
+                .prefetch_related('images', 'variants')
                 .first())
         if not item:
             return Response({'detail': 'Not found.'}, status=drf_status.HTTP_404_NOT_FOUND)
@@ -181,7 +212,7 @@ class ProductItemBySlugView(APIView):
     def get(self, request, slug):
         item = (ProductItem.objects
                 .filter(slug=slug, is_active=True)
-                .prefetch_related('images')
+                .prefetch_related('images', 'variants')
                 .first())
         if not item:
             return Response({'detail': 'Not found.'}, status=drf_status.HTTP_404_NOT_FOUND)
@@ -398,6 +429,39 @@ def _process_product_charge(data):
         if not product:
             invalid_reason = f'Unknown or inactive product ({pid})'
             break
+
+        # Resolve the size, if this product tracks stock per size. Like
+        # everything else in this loop the client's value is only a lookup key —
+        # the variant must be scoped to THIS product, so a variant_id belonging
+        # to a different product can't be used to decrement someone else's
+        # stock. Every branch fails CLOSED (invalidating the whole cart) rather
+        # than guessing a size and shipping the wrong one.
+        #
+        # Note: variants carry no price, so none of this touches the pricing
+        # block below. That is the whole reason per-size pricing was rejected.
+        variant = None
+        raw_variant_id = item.get('variant_id')
+        active_variants = product.variants.filter(is_active=True)
+        if active_variants.exists():
+            if raw_variant_id in (None, ''):
+                invalid_reason = f'No size selected for product {pid} ({product.name})'
+                break
+            try:
+                variant = active_variants.filter(pk=int(raw_variant_id)).first()
+            except (TypeError, ValueError):
+                variant = None
+            if not variant:
+                invalid_reason = (
+                    f'Unknown, inactive, or mismatched size ({raw_variant_id!r}) '
+                    f'for product {pid}'
+                )
+                break
+        elif raw_variant_id not in (None, ''):
+            # A size was sent for a product that has none — stale cart or
+            # tampering. Either way the cart no longer describes what's on sale.
+            invalid_reason = f'Product {pid} has no sizes, but one was selected'
+            break
+
         if product.is_digital:
             # Digital products are priced in GHS only — the same price applies to
             # Ghana and international buyers, with a USD figure shown alongside for
@@ -413,7 +477,7 @@ def _process_product_charge(data):
         if unit_price is None:
             invalid_reason = f'Product {pid} has no price set'
             break
-        validated_items.append(_Line(product, qty, unit_price, line_currency))
+        validated_items.append(_Line(product, qty, unit_price, line_currency, variant))
 
     # Nothing physical in the cart means nothing to deliver. Zeroed here rather
     # than trusted from the client so a stale or tampered delivery_zone_id can
@@ -535,13 +599,18 @@ def _process_product_charge(data):
             # and the admin, so changing its format is its own small task.
             price      = str(line.unit_price),
             quantity   = line.qty,
+            # Snapshotted as text, not a FK — so this order still reads correctly
+            # if the size is later relabelled, restocked or deleted.
+            variant_label = line.variant.label if line.variant else '',
         )
     # Physical items only. _decrement_stock writes stock_status through a queryset
     # .update(), which bypasses ProductItem.save() and therefore the digital guard
     # living there — a digital item reaching it would be flipped to out_of_stock
     # and disappear from the shop after its first sale.
     shortages = _decrement_stock(
-        [{'id': line.product.pk, 'quantity': line.qty}
+        [{'id': line.product.pk,
+          'variant_id': line.variant.pk if line.variant else None,
+          'quantity': line.qty}
          for line in validated_items if not line.product.is_digital]
     )
 

@@ -47,6 +47,10 @@ export default function ProductDetailPage() {
   const [state, setState]     = useState('loading')  // loading | found | not_found | error
   const [activeImg, setActive] = useState(0)
   const [added, setAdded]     = useState(false)
+  // Deliberately NOT pre-selected, even when only one size is in stock — an
+  // unchosen size is the one thing the server rejects outright, so making the
+  // customer pick is what stops a silent wrong-size order.
+  const [sizeId, setSizeId]   = useState(null)
 
   useEffect(() => {
     let cancelled = false
@@ -56,6 +60,7 @@ export default function ProductDetailPage() {
         if (cancelled) return
         setItem(r.data)
         setActive(0)
+        setSizeId(null)
         setState('found')
       })
       .catch(err => {
@@ -103,7 +108,16 @@ export default function ProductDetailPage() {
       ? { color: LOW_STOCK_COLOR, label: `Only ${item.quantity} left` }
       : (STOCK[item.stock_status] || STOCK.coming_soon)
 
-  const canBuy  = isDigital || item.stock_status === 'in_stock'
+  // Sizes are an optional per-product capability — a dress has them, a lipstick
+  // doesn't, and neither is a rule about its category.
+  const sizes       = item.variants || []
+  const hasSizes    = sizes.length > 0
+  const chosenSize  = sizes.find(v => v.id === sizeId) || null
+
+  const inStock = isDigital || item.stock_status === 'in_stock'
+  // For a sized product, "can buy" additionally requires a size to be chosen —
+  // and the chosen one to still be in stock.
+  const canBuy  = inStock && (!hasSizes || !!chosenSize?.in_stock)
   const soldOut = !isDigital && item.stock_status === 'out_of_stock'
 
   // Primary image first, then any gallery extras. ProductItem.image remains the
@@ -128,13 +142,17 @@ export default function ProductDetailPage() {
       url: `${SITE}/product/${item.slug}`,
       price: productUnitPrice(item, region),
       priceCurrency: region === 'usa' && item.price_usd && !isDigital ? 'USD' : 'GHS',
-      availability: canBuy ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock',
+      // `inStock`, NOT `canBuy` — canBuy is false on a sized product until the
+      // visitor clicks a size, and the build-time pre-renderer never clicks
+      // anything. Using it here would publish every dress as OutOfStock to
+      // Google and the AI crawlers.
+      availability: inStock ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock',
     },
   }
 
   function handleAdd() {
     if (!canBuy) return
-    addToCart(item)
+    addToCart(item, chosenSize)
     setAdded(true)
     setTimeout(() => setAdded(false), 1600)
   }
@@ -220,9 +238,44 @@ export default function ProductDetailPage() {
               {item.description}
             </p>
 
-            {/* Phase C2 slot: the size picker belongs here, between the
-                description and the add-to-cart button. Laid out this way now so
-                adding it doesn't mean rearranging the page. */}
+            {/* Size picker. Sold-out sizes are SHOWN, greyed and unclickable
+                rather than hidden — the full range tells the customer what's
+                normally stocked, and a visibly absent size signals demand. */}
+            {hasSizes && (
+              <div style={{ marginTop: '0.35rem' }}>
+                <p style={{ fontFamily: 'var(--sans)', fontSize: '0.62rem', letterSpacing: '0.28em', textTransform: 'uppercase', color: 'var(--taupe-mut)', marginBottom: '0.6rem' }}>
+                  Size{chosenSize ? <span style={{ color: 'var(--champ)' }}> — {chosenSize.label}</span> : ''}
+                </p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  {sizes.map(v => {
+                    const selected = v.id === sizeId
+                    return (
+                      <button
+                        key={v.id}
+                        onClick={() => v.in_stock && setSizeId(v.id)}
+                        disabled={!v.in_stock}
+                        aria-pressed={selected}
+                        title={v.in_stock ? `${v.label} — in stock` : `${v.label} — sold out`}
+                        style={{
+                          minWidth: '3rem', padding: '0.6rem 0.9rem', borderRadius: '9999px',
+                          fontFamily: 'var(--sans)', fontSize: '0.75rem', fontWeight: 600,
+                          letterSpacing: '0.08em', textTransform: 'uppercase',
+                          cursor: v.in_stock ? 'pointer' : 'not-allowed',
+                          background: selected ? 'var(--metal)' : 'transparent',
+                          color: selected ? '#1a130a' : v.in_stock ? 'var(--bone)' : 'var(--taupe-mut)',
+                          border: `1px solid ${selected ? 'transparent' : 'var(--hair)'}`,
+                          opacity: v.in_stock ? 1 : 0.45,
+                          textDecoration: v.in_stock ? 'none' : 'line-through',
+                          transition: 'all 0.25s var(--ease)',
+                        }}
+                      >
+                        {v.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
 
             <button
               onClick={handleAdd}
@@ -239,9 +292,14 @@ export default function ProductDetailPage() {
                 }),
               }}
             >
-              {!canBuy
-                ? (item.stock_status === 'coming_soon' ? 'Coming Soon' : 'Out of Stock')
-                : added ? '✓ Added to cart' : <>Add to Cart <ArrowIcon /></>}
+              {/* "Select a size" must win over "Out of Stock" when the product
+                  itself IS in stock — otherwise a dress with every size
+                  available reads as sold out until something is clicked. */}
+              {canBuy
+                ? (added ? '✓ Added to cart' : <>Add to Cart <ArrowIcon /></>)
+                : item.stock_status === 'coming_soon' ? 'Coming Soon'
+                : inStock && hasSizes          ? 'Select a size'
+                : 'Out of Stock'}
             </button>
 
             {added && (

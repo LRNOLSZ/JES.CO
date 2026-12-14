@@ -11,7 +11,7 @@ from django.utils import timezone
 
 from .models import (
     DeliveryZone, DigitalEntitlement, Order, ProductImage, ProductItem,
-    ShopAccessToken, ShopSession,
+    ProductVariant, ShopAccessToken, ShopSession,
 )
 from .views import _process_product_charge, _tracking_url
 
@@ -486,6 +486,270 @@ class ProductDetailApiTests(TestCase):
     def test_list_endpoint_includes_slug_so_cards_can_link(self):
         response = self.client.get(reverse('product-list'))
         self.assertTrue(all(p['slug'] for p in response.data))
+
+
+# ── Per-size stock (Phase C2) ──────────────────────────────────────────────────
+
+class ProductVariantStockTests(TestCase):
+    """`ProductItem.quantity` is a DENORMALISED sum of its sizes — the riskiest
+    part of the C2 design, because a denormalised value that drifts means the
+    shop advertises stock that doesn't exist. Each way it could drift gets a
+    test."""
+
+    def setUp(self):
+        self.product = ProductItem.objects.create(
+            name='Velvet Wrap Dress', description='A dress.', price=Decimal('250.00'),
+            image=_test_image(), category='collections', quantity=0, is_active=True,
+        )
+
+    def _variant(self, label, qty, **kw):
+        return ProductVariant.objects.create(product=self.product, label=label, quantity=qty, **kw)
+
+    def test_sum_recalculates_when_a_size_is_added(self):
+        self._variant('S', 2)
+        self._variant('M', 4)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.quantity, 6)
+        self.assertEqual(self.product.stock_status, 'in_stock')
+
+    def test_sum_recalculates_when_a_size_quantity_changes(self):
+        v = self._variant('M', 4)
+        v.quantity = 9
+        v.save()
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.quantity, 9)
+
+    def test_sum_recalculates_when_a_size_is_deleted(self):
+        self._variant('S', 2)
+        m = self._variant('M', 4)
+        m.delete()
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.quantity, 2)
+
+    def test_deactivated_size_is_excluded_from_the_sum(self):
+        self._variant('S', 2)
+        m = self._variant('M', 4)
+        m.is_active = False
+        m.save()
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.quantity, 2)
+
+    def test_product_goes_out_of_stock_only_when_every_size_is_gone(self):
+        s = self._variant('S', 1)
+        m = self._variant('M', 1)
+        s.quantity = 0
+        s.save()
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_status, 'in_stock')  # M still available
+
+        m.quantity = 0
+        m.save()
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_status, 'out_of_stock')
+
+    def test_a_manual_coming_soon_survives_recalculation(self):
+        """'Coming Soon' is a deliberate editorial state — photographed but not
+        for sale yet. Adding stock must not silently publish it."""
+        self.product.stock_status = 'coming_soon'
+        self.product.save()
+        self._variant('S', 5)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.quantity, 5)
+        self.assertEqual(self.product.stock_status, 'coming_soon')
+
+    def test_a_sized_product_does_not_hide_itself_before_sizes_are_added(self):
+        """The `save()` guard. A sized product sits at quantity 0 until its sizes
+        exist; the save-time rule would otherwise flip it to out_of_stock on the
+        next save and it would never come back. Exactly the bug digital products
+        already hit."""
+        self._variant('S', 3)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_status, 'in_stock')
+
+        # A later unrelated edit must not re-derive status from the stale
+        # in-memory quantity.
+        self.product.description = 'Edited.'
+        self.product.save()
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock_status, 'in_stock')
+        self.assertEqual(self.product.quantity, 3)
+
+    def test_duplicate_size_label_on_one_product_is_rejected(self):
+        """Two rows both labelled 'M' would render as duplicate buttons with
+        separately-tracked stock — one would always be wrong."""
+        from django.db import IntegrityError, transaction
+        self._variant('M', 1)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self._variant('M', 5)
+
+    def test_the_same_label_on_a_different_product_is_fine(self):
+        other = ProductItem.objects.create(
+            name='Silk Shift Dress', description='d', price=Decimal('300.00'),
+            image=_test_image(), category='collections', quantity=0, is_active=True,
+        )
+        self._variant('M', 1)
+        ProductVariant.objects.create(product=other, label='M', quantity=1)
+        self.assertEqual(ProductVariant.objects.filter(label='M').count(), 2)
+
+    def test_a_digital_product_cannot_have_sizes(self):
+        from django.core.exceptions import ValidationError
+        digital = ProductItem.objects.create(
+            name='Bridal Guide', description='PDF', price=Decimal('80.00'),
+            image=_test_image(), category='makeup', product_type='digital',
+            digital_file=SimpleUploadedFile('g.pdf', b'%PDF-1.4', content_type='application/pdf'),
+            is_active=True,
+        )
+        ProductVariant.objects.create(product=digital, label='M', quantity=1)
+        with self.assertRaises(ValidationError):
+            digital.full_clean()
+
+    def test_serializer_exposes_only_active_sizes(self):
+        self._variant('S', 2)
+        self._variant('M', 4, is_active=False)
+        response = self.client.get(reverse('product-by-slug', args=[self.product.slug]))
+        labels = [v['label'] for v in response.data['variants']]
+        self.assertEqual(labels, ['S'])
+
+    def test_serializer_reports_in_stock_per_size(self):
+        self._variant('S', 0)
+        self._variant('M', 3)
+        response = self.client.get(reverse('product-by-slug', args=[self.product.slug]))
+        by_label = {v['label']: v for v in response.data['variants']}
+        self.assertFalse(by_label['S']['in_stock'])
+        self.assertTrue(by_label['M']['in_stock'])
+
+
+@patch('products.views.send_branded_email')
+class VariantCheckoutTests(TestCase):
+    """The checkout path must never guess a size. Every rejection asserts the
+    variant's stock is UNCHANGED as well as that no Order exists — a test that
+    only checked the order count would pass even if stock had been wrongly
+    taken, which is the failure that actually costs a garment."""
+
+    def setUp(self):
+        self.sized = ProductItem.objects.create(
+            name='Velvet Wrap Dress', description='A dress.', price=Decimal('100.00'),
+            image=_test_image(), category='collections', quantity=0, is_active=True,
+        )
+        self.small = ProductVariant.objects.create(product=self.sized, label='S', quantity=3)
+        self.large = ProductVariant.objects.create(product=self.sized, label='L', quantity=5)
+
+        self.plain = ProductItem.objects.create(
+            name='Matte Lipstick', description='d', price=Decimal('50.00'),
+            image=_test_image(), category='makeup', quantity=10, is_active=True,
+        )
+
+    def _assert_nothing_happened(self, response):
+        self.assertEqual(response.data, {'detail': 'Flagged for review.'})
+        self.assertEqual(Order.objects.count(), 0)
+        self.small.refresh_from_db()
+        self.large.refresh_from_db()
+        self.assertEqual(self.small.quantity, 3)
+        self.assertEqual(self.large.quantity, 5)
+
+    def test_valid_size_decrements_that_size_and_snapshots_the_label(self, mock_email):
+        items = [{'id': self.sized.pk, 'variant_id': self.small.pk, 'quantity': 2}]
+        response = _process_product_charge(_charge_data(items, 20000))
+
+        self.assertNotEqual(response.data, {'detail': 'Flagged for review.'})
+        order = Order.objects.get()
+
+        line = order.items.get()
+        self.assertEqual(line.variant_label, 'S')
+        self.assertEqual(line.display_name, 'Velvet Wrap Dress — S')
+
+        # The chosen size dropped; the other is untouched.
+        self.small.refresh_from_db()
+        self.large.refresh_from_db()
+        self.assertEqual(self.small.quantity, 1)
+        self.assertEqual(self.large.quantity, 5)
+
+        # And the product's denormalised total followed it.
+        self.sized.refresh_from_db()
+        self.assertEqual(self.sized.quantity, 6)
+
+    def test_product_without_sizes_still_checks_out_with_no_label(self, mock_email):
+        """C2 must not disturb the existing catalogue."""
+        items = [{'id': self.plain.pk, 'quantity': 1}]
+        response = _process_product_charge(_charge_data(items, 5000))
+
+        self.assertNotEqual(response.data, {'detail': 'Flagged for review.'})
+        line = Order.objects.get().items.get()
+        self.assertEqual(line.variant_label, '')
+        self.assertEqual(line.display_name, 'Matte Lipstick')
+        self.plain.refresh_from_db()
+        self.assertEqual(self.plain.quantity, 9)
+
+    def test_no_size_sent_for_a_sized_product_is_rejected(self, mock_email):
+        """The case that would be reached by a cart saved before the product had
+        sizes — must fail closed rather than pick one."""
+        items = [{'id': self.sized.pk, 'quantity': 1}]
+        self._assert_nothing_happened(_process_product_charge(_charge_data(items, 10000)))
+
+    def test_a_size_belonging_to_another_product_is_rejected(self, mock_email):
+        other = ProductItem.objects.create(
+            name='Silk Shift Dress', description='d', price=Decimal('100.00'),
+            image=_test_image(), category='collections', quantity=0, is_active=True,
+        )
+        foreign = ProductVariant.objects.create(product=other, label='M', quantity=7)
+
+        items = [{'id': self.sized.pk, 'variant_id': foreign.pk, 'quantity': 1}]
+        self._assert_nothing_happened(_process_product_charge(_charge_data(items, 10000)))
+
+        foreign.refresh_from_db()
+        self.assertEqual(foreign.quantity, 7)  # another product's stock untouched
+
+    def test_an_inactive_size_is_rejected(self, mock_email):
+        self.small.is_active = False
+        self.small.save()
+        items = [{'id': self.sized.pk, 'variant_id': self.small.pk, 'quantity': 1}]
+        self._assert_nothing_happened(_process_product_charge(_charge_data(items, 10000)))
+
+    def test_a_size_sent_for_a_product_without_sizes_is_rejected(self, mock_email):
+        items = [{'id': self.plain.pk, 'variant_id': self.small.pk, 'quantity': 1}]
+        response = _process_product_charge(_charge_data(items, 5000))
+        self.assertEqual(response.data, {'detail': 'Flagged for review.'})
+        self.assertEqual(Order.objects.count(), 0)
+        self.plain.refresh_from_db()
+        self.assertEqual(self.plain.quantity, 10)
+
+    def test_a_malformed_size_id_is_rejected(self, mock_email):
+        items = [{'id': self.sized.pk, 'variant_id': 'not-a-number', 'quantity': 1}]
+        self._assert_nothing_happened(_process_product_charge(_charge_data(items, 10000)))
+
+    def test_a_nonexistent_size_id_is_rejected(self, mock_email):
+        items = [{'id': self.sized.pk, 'variant_id': 999999, 'quantity': 1}]
+        self._assert_nothing_happened(_process_product_charge(_charge_data(items, 10000)))
+
+    def test_two_sizes_of_one_product_each_decrement_their_own_stock(self, mock_email):
+        """The order-level counterpart of the cart-identity fix: one checkout
+        carrying the same product twice in different sizes must reduce both, not
+        one of them twice."""
+        items = [
+            {'id': self.sized.pk, 'variant_id': self.small.pk, 'quantity': 1},
+            {'id': self.sized.pk, 'variant_id': self.large.pk, 'quantity': 2},
+        ]
+        response = _process_product_charge(_charge_data(items, 30000))
+
+        self.assertNotEqual(response.data, {'detail': 'Flagged for review.'})
+        self.small.refresh_from_db()
+        self.large.refresh_from_db()
+        self.assertEqual(self.small.quantity, 2)
+        self.assertEqual(self.large.quantity, 3)
+
+        labels = sorted(i.variant_label for i in Order.objects.get().items.all())
+        self.assertEqual(labels, ['L', 'S'])
+
+    def test_overselling_a_size_still_completes_but_clamps_at_zero(self, mock_email):
+        """Payment is already captured by the time stock is touched, so the sale
+        must not be refused here — but stock must never go negative."""
+        items = [{'id': self.sized.pk, 'variant_id': self.small.pk, 'quantity': 5}]
+        response = _process_product_charge(_charge_data(items, 50000))
+
+        self.assertNotEqual(response.data, {'detail': 'Flagged for review.'})
+        self.small.refresh_from_db()
+        self.assertEqual(self.small.quantity, 0)
 
 
 # ── Mixed-currency price verification (Phase B) ────────────────────────────────

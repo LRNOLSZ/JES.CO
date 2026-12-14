@@ -191,7 +191,7 @@ export default function OrderTrackingPage() {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                   {order.items.map((item, i) => (
                     <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontFamily: 'var(--sans)', fontSize: '0.85rem', color: 'var(--taupe)', padding: '0.5rem 0', borderBottom: '1px solid var(--hair)' }}>
-                      <span>{item.name} <span style={{ color: 'var(--taupe-mut)' }}>×{item.quantity}</span></span>
+                      <span>{item.display_name || item.name} <span style={{ color: 'var(--taupe-mut)' }}>×{item.quantity}</span></span>
                       <span style={{ color: 'var(--bone)' }}>{item.price}</span>
                     </div>
                   ))}

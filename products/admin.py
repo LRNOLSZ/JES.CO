@@ -11,6 +11,7 @@ from jesrestudio_backend.email_backends import send_branded_email
 
 from .models import (
     DeliveryZone, DigitalEntitlement, Order, OrderItem, ProductImage, ProductItem,
+    ProductVariant,
 )
 from .views import _account_url, _tracking_url
 
@@ -47,8 +48,8 @@ class OrderItemInline(TabularInline):
     model         = OrderItem
     extra         = 0
     tab           = True
-    fields        = ('name', 'price', 'quantity')
-    readonly_fields = ('name', 'price', 'quantity')
+    fields        = ('name', 'variant_label', 'price', 'quantity')
+    readonly_fields = ('name', 'variant_label', 'price', 'quantity')
 
 
 STATUS_COLORS = {
@@ -167,12 +168,31 @@ class ProductImageInline(TabularInline):
         return url_preview(obj.image, size=70)
 
 
+class ProductVariantInline(TabularInline):
+    """Per-size stock. Leaving this empty is the normal case — a makeup set has
+    no sizes — and the product then uses its own Units in Stock field as before.
+
+    Once a size exists here, THIS is where stock is managed: the product's
+    Units in Stock becomes the automatically-maintained total of these rows, and
+    editing it directly has no lasting effect.
+    """
+    model           = ProductVariant
+    extra           = 0
+    tab             = True
+    fields          = ('label', 'quantity', 'is_active', 'order')
+
+
 @admin.register(ProductItem)
 class ProductItemAdmin(ModelAdmin):
-    inlines = [ProductImageInline]
+    inlines = [ProductImageInline, ProductVariantInline]
     # `quantity` stays inline-editable: physical stock management is the daily
-    # workflow and list_editable can't be made conditional per row. On a digital
-    # row the value is simply ignored by ProductItem.save().
+    # workflow and list_editable can't be made conditional per row. Two kinds of
+    # row ignore the value typed here, and that is accepted rather than worked
+    # around, because there is no per-row way to hide it:
+    #   - digital  — has no stock; ignored by ProductItem.save().
+    #   - sized    — stock lives per size, and this column is the auto-maintained
+    #                total, so an edit here is overwritten by the next
+    #                recalculate_variant_stock(). Edit the Sizes/Variants tab.
     list_display  = ('thumb', 'name', 'category_badge', 'type_badge', 'price_display', 'price_usd_display', 'stock_badge', 'quantity', 'order', 'is_active', 'created_at')
     list_editable = ('quantity', 'order', 'is_active')
     list_filter   = ('product_type', 'category', 'stock_status', 'is_active')

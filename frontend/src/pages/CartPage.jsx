@@ -4,7 +4,7 @@ import { motion } from 'framer-motion'
 import axios from 'axios'
 import JescoNavbar from '../components/JescoNavbar'
 import JescoFooter from '../components/JescoFooter'
-import { useCart } from '../context/CartContext'
+import { useCart, lineKey, lineName } from '../context/CartContext'
 import { useRegion } from '../context/RegionContext'
 import { formatPrice } from '../utils/price'
 import { useExchangeRate } from '../hooks/useExchangeRate'
@@ -164,12 +164,34 @@ export default function CartPage() {
     try {
       const { data } = await axios.get('/api/products/')
       const byId = Object.fromEntries(data.map(p => [p.id, p]))
+
+      // A line saved before this product had sizes carries no variant_id. The
+      // server rejects that outright and flags the whole cart (money captured,
+      // order withheld), so catch it here and ask for a re-pick instead.
+      const needSize = cart.filter(i => {
+        const p = byId[i.id]
+        return p && (p.variants || []).length > 0 && !i.variant_id
+      })
+      if (needSize.length) {
+        return `Please choose a size for: ${needSize.map(i => i.name).join(', ')}. `
+             + `Remove the item and pick a size from its page.`
+      }
+
       const shortages = cart.filter(i => {
         const p = byId[i.id]
-        return p && p.quantity != null && i.quantity > p.quantity
+        if (!p) return false
+        // Stock is per size when the product has sizes — comparing against the
+        // product's total would let 3 of size M through on a product holding 10
+        // units spread across S/M/L.
+        if (i.variant_id) {
+          const v = (p.variants || []).find(v => v.id === i.variant_id)
+          if (!v) return true          // size withdrawn since it was added
+          return i.quantity > v.quantity
+        }
+        return p.quantity != null && i.quantity > p.quantity
       })
       if (shortages.length) {
-        return `Not enough stock for: ${shortages.map(i => i.name).join(', ')}. Please adjust your cart.`
+        return `Not enough stock for: ${shortages.map(lineName).join(', ')}. Please adjust your cart.`
       }
       return null
     } catch {
@@ -186,7 +208,10 @@ export default function CartPage() {
       total:               `${totalCurrency} ${total.toFixed(2)}`,
       delivery_zone_id:    selectedZone?.id || null,
       delivery_fee:        deliveryFee,
-      items: cart.map(i => ({ product_id: i.id, name: i.name, price: itemPrice(i) || '', quantity: i.quantity })),
+      // lineName so the size reaches her WhatsApp message — this path creates no
+      // Order (she completes it via Paystack herself), so the name string is all
+      // that carries the size, and without it she can't know which to pack.
+      items: cart.map(i => ({ product_id: i.id, name: lineName(i), price: itemPrice(i) || '', quantity: i.quantity })),
     }
     try {
       const { data } = await axios.post('/api/products/orders/', payload)
@@ -234,7 +259,18 @@ export default function CartPage() {
         address:          form.address,
         notes:            form.notes,
         delivery_zone_id: selectedZone?.id,
-        items: cart.map(i => ({ id: i.id, name: i.name, price: itemPrice(i), quantity: i.quantity })),
+        // ⚠️ `variant_id` is NOT optional for a sized product. The server
+        // re-derives every line from the DB and rejects the whole cart if a
+        // product with sizes arrives without one — which means Paystack
+        // captures the money and the order is withheld for manual review. Omit
+        // this and every single fashion order breaks that way.
+        items: cart.map(i => ({
+          id:         i.id,
+          variant_id: i.variant_id || null,
+          name:       i.name,
+          price:      itemPrice(i),
+          quantity:   i.quantity,
+        })),
       },
       callback: (response) => {
         setTrackingRef(response.reference)
@@ -334,25 +370,35 @@ export default function CartPage() {
                 <p style={{ fontFamily: 'var(--sans)', fontSize: '0.62rem', letterSpacing: '0.38em', textTransform: 'uppercase', color: 'var(--champ)', marginBottom: '1.25rem' }}>Items</p>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginBottom: '1.5rem' }}>
                   {cart.map(item => {
+                    const key = lineKey(item)
                     const currentStock = stockById[item.id]
-                    const soldOut = currentStock && currentStock.stock_status !== 'in_stock'
+                    // For a sized line the relevant availability is THAT size's,
+                    // not the product's — a dress with L in stock must still show
+                    // the S line as sold out. Read from the product object this
+                    // page already fetched, so no extra request.
+                    const variantNow = item.variant_id
+                      ? (currentStock?.variants || []).find(v => v.id === item.variant_id)
+                      : null
+                    const soldOut = item.variant_id
+                      ? (currentStock ? !variantNow || !variantNow.in_stock : false)
+                      : (currentStock && currentStock.stock_status !== 'in_stock')
                     return (
-                    <div key={item.id} style={{ display: 'flex', gap: '1rem', alignItems: 'center', padding: '1rem', borderRadius: '12px', border: '1px solid var(--hair)', background: 'color-mix(in srgb, var(--bone) 3%, transparent)', opacity: soldOut ? 0.5 : 1, filter: soldOut ? 'grayscale(0.7)' : 'none' }}>
+                    <div key={key} style={{ display: 'flex', gap: '1rem', alignItems: 'center', padding: '1rem', borderRadius: '12px', border: '1px solid var(--hair)', background: 'color-mix(in srgb, var(--bone) 3%, transparent)', opacity: soldOut ? 0.5 : 1, filter: soldOut ? 'grayscale(0.7)' : 'none' }}>
                       {item.image_url && (
                         <img src={item.image_url} alt={item.name} style={{ width: '60px', height: '60px', objectFit: 'cover', borderRadius: '8px', flexShrink: 0, border: '1px solid var(--hair)' }} />
                       )}
                       <div style={{ flex: 1, minWidth: 0 }}>
-                        <p className="serif" style={{ fontSize: '0.95rem', color: 'var(--bone)', marginBottom: '0.2rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.name}</p>
+                        <p className="serif" style={{ fontSize: '0.95rem', color: 'var(--bone)', marginBottom: '0.2rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{lineName(item)}</p>
                         <p style={{ fontFamily: 'var(--sans)', fontSize: '0.78rem', color: 'var(--champ)' }}>{itemPrice(item)}</p>
                         {soldOut && (
                           <p style={{ fontFamily: 'var(--sans)', fontSize: '0.68rem', letterSpacing: '0.1em', textTransform: 'uppercase', color: '#9b1c1c', marginTop: '0.2rem' }}>Sold Out</p>
                         )}
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
-                        <button onClick={() => updateQty(item.id, item.quantity - 1)} style={{ width: '24px', height: '24px', borderRadius: '50%', border: '1px solid var(--hair)', background: 'transparent', color: 'var(--bone)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.9rem' }}>−</button>
+                        <button onClick={() => updateQty(key, item.quantity - 1)} style={{ width: '24px', height: '24px', borderRadius: '50%', border: '1px solid var(--hair)', background: 'transparent', color: 'var(--bone)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.9rem' }}>−</button>
                         <span style={{ fontFamily: 'var(--sans)', fontSize: '0.85rem', color: 'var(--bone)', minWidth: '20px', textAlign: 'center' }}>{item.quantity}</span>
-                        <button onClick={() => updateQty(item.id, item.quantity + 1)} disabled={soldOut} style={{ width: '24px', height: '24px', borderRadius: '50%', border: '1px solid var(--hair)', background: 'transparent', color: 'var(--bone)', cursor: soldOut ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.9rem', opacity: soldOut ? 0.4 : 1 }}>+</button>
-                        <button onClick={() => removeFromCart(item.id)} style={{ background: 'none', border: 'none', color: 'rgba(200,80,80,0.5)', cursor: 'pointer', fontSize: '1rem', marginLeft: '0.25rem' }}>✕</button>
+                        <button onClick={() => updateQty(key, item.quantity + 1)} disabled={soldOut} style={{ width: '24px', height: '24px', borderRadius: '50%', border: '1px solid var(--hair)', background: 'transparent', color: 'var(--bone)', cursor: soldOut ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.9rem', opacity: soldOut ? 0.4 : 1 }}>+</button>
+                        <button onClick={() => removeFromCart(key)} style={{ background: 'none', border: 'none', color: 'rgba(200,80,80,0.5)', cursor: 'pointer', fontSize: '1rem', marginLeft: '0.25rem' }}>✕</button>
                       </div>
                     </div>
                     )

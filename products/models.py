@@ -65,7 +65,9 @@ class ProductItem(models.Model):
                    )
     stock_status = models.CharField(max_length=20, choices=STOCK_CHOICES, default='in_stock')
     quantity     = models.PositiveIntegerField(default=0,
-                     help_text='Units in stock. Auto-syncs Stock Status below — flips to Out of Stock at 0.')
+                     help_text='Units in stock. Auto-syncs Stock Status below — flips to Out of Stock at 0. '
+                               'If this product has sizes, leave this alone: it becomes the total of '
+                               'its sizes, maintained automatically. Set stock per size in the Sizes tab.')
     order        = models.PositiveIntegerField(default=0,
                      help_text='Lower number appears first')
     is_active    = models.BooleanField(default=True,
@@ -86,6 +88,13 @@ class ProductItem(models.Model):
             raise ValidationError({
                 'digital_file': 'A digital product needs a PDF attached, otherwise '
                                 'customers would pay and receive nothing.'
+            })
+        # A PDF has no size. Guarded so the fulfilment boundary stays clean rather
+        # than relying on nobody ever adding a variant to a download by mistake.
+        if self.product_type == 'digital' and self.pk and self.variants.exists():
+            raise ValidationError({
+                'product_type': 'This product has sizes, so it cannot be a digital '
+                                'download. Remove its sizes first.'
             })
         super().clean()
 
@@ -112,20 +121,68 @@ class ProductItem(models.Model):
         if not self.slug:
             self.slug = self._unique_slug()
 
-        # Physical items only. Without this guard a digital product — which has
-        # no stock and so sits at quantity 0 forever — would flip itself to
-        # 'out_of_stock' on its very first save and disappear from the shop the
-        # moment it was created.
-        if self.product_type == 'physical':
+        # Physical items only, and only when stock isn't owned by variants.
+        #
+        # Two separate traps closed here, both the SAME bug shape — save() hiding
+        # a product whose `quantity` is legitimately 0:
+        #   - digital: has no stock at all, sits at 0 forever.
+        #   - variants: `quantity` is a derived SUM maintained by
+        #     recalculate_variant_stock(). A new variant product is at 0 until
+        #     its sizes are added, so without this guard it would flip itself to
+        #     'out_of_stock' on first save and never recover.
+        # `self.pk and` is required — a brand-new unsaved instance has no pk, so
+        # self.variants has nothing to query against.
+        owns_own_stock = not (self.pk and self.variants.exists())
+        if self.product_type == 'physical' and owns_own_stock:
             if self.quantity <= 0 and self.stock_status == 'in_stock':
                 self.stock_status = 'out_of_stock'
             elif self.quantity > 0 and self.stock_status == 'out_of_stock':
                 self.stock_status = 'in_stock'
         super().save(*args, **kwargs)
 
+    def recalculate_variant_stock(self):
+        """Re-derive `quantity` and `stock_status` from this product's variants.
+
+        Variants hold the truth for a product that has them; `quantity` is a
+        denormalised sum kept in step with them, which is what lets every
+        existing stock badge, admin column and the cart's stock check keep
+        working unchanged — only the *decrement* has to know about sizes.
+
+        Writes through a queryset `.update()` rather than `save()` on purpose, so
+        it can't re-enter the save-time status logic above (which would fight it).
+        Call this after ANY change to a variant's quantity or is_active.
+        """
+        from django.db.models import Sum
+        if not self.pk:
+            return
+        total = (self.variants.filter(is_active=True)
+                 .aggregate(total=Sum('quantity'))['total'] or 0)
+
+        # 'coming_soon' is a deliberate manual state ("photographed, not for sale
+        # yet"), so stock arriving must not silently publish it. Same special-case
+        # that _decrement_stock already respects.
+        updates = {'quantity': total}
+        if self.stock_status != 'coming_soon':
+            updates['stock_status'] = 'in_stock' if total > 0 else 'out_of_stock'
+
+        ProductItem.objects.filter(pk=self.pk).update(**updates)
+        self.quantity = total
+        if 'stock_status' in updates:
+            self.stock_status = updates['stock_status']
+
     @property
     def is_digital(self):
         return self.product_type == 'digital'
+
+    @property
+    def has_variants(self):
+        """Whether this product's stock is tracked per size.
+
+        A capability, never a category rule — a ring has sizes, a scarf doesn't,
+        and both are accessories. Hits the DB, so don't call it inside a loop;
+        prefer a prefetched `variants` list where one is available.
+        """
+        return bool(self.pk) and self.variants.filter(is_active=True).exists()
 
     def __str__(self):
         return f'{self.get_category_display()} — {self.name}'
@@ -165,6 +222,66 @@ class ProductImage(models.Model):
 
     def __str__(self):
         return f'{self.product.name} — image {self.order}'
+
+
+class ProductVariant(models.Model):
+    """One size of a product, with its own stock count.
+
+    Exists because "3 dresses in stock" is useless if all three are size S and
+    the buyer wants L — overselling a size means a real refund, since Maame Ama
+    holds actual garments.
+
+    **No price field, on purpose.** One price per product means the whole
+    price-verification path in `products/views.py` needs no changes at all for
+    fashion — and that is precisely the code that carried F-01 (negative
+    quantity) and F-17 (zero price). If per-size pricing is ever genuinely
+    needed, it is a separate change that must come with its own tests.
+
+    Like `ProductImage`, this is an optional capability **per product**, never a
+    rule about a category: a ring has sizes, a scarf doesn't, both are
+    accessories. Makeup sets simply never get variants.
+    """
+    product   = models.ForeignKey(ProductItem, on_delete=models.CASCADE, related_name='variants')
+    label     = models.CharField(max_length=50,
+                  help_text='Free text, whatever fits the product — "S", "M", "41", "One Size".')
+    quantity  = models.PositiveIntegerField(default=0,
+                  help_text='Units of THIS size in stock. The product\'s overall '
+                            'stock count is the total of its sizes, kept in sync '
+                            'automatically — edit it here, not on the product.')
+    order     = models.PositiveIntegerField(default=0, help_text='Lower number appears first')
+    is_active = models.BooleanField(default=True,
+                  help_text='Uncheck to stop offering this size without losing its '
+                            'stock count or deleting it.')
+
+    class Meta:
+        ordering            = ['order', 'pk']
+        verbose_name        = 'Size / Variant'
+        verbose_name_plural = 'Sizes / Variants'
+        constraints = [
+            # Two rows both labelled "M" would show as duplicate buttons with
+            # separately-tracked stock — one would always be wrong.
+            models.UniqueConstraint(fields=['product', 'label'],
+                                    name='uniq_variant_label_per_product'),
+        ]
+
+    def __str__(self):
+        return f'{self.product.name} — {self.label}'
+
+    @property
+    def in_stock(self):
+        return self.is_active and self.quantity > 0
+
+    # save/delete both re-derive the parent's denormalised total. Without this
+    # the sum drifts the moment a size is restocked or removed, and the shop
+    # would show stock that doesn't exist (or hide stock that does).
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        self.product.recalculate_variant_stock()
+
+    def delete(self, *args, **kwargs):
+        product = self.product
+        super().delete(*args, **kwargs)
+        product.recalculate_variant_stock()
 
 
 class DeliveryZone(models.Model):
@@ -237,13 +354,28 @@ class OrderItem(models.Model):
     name       = models.CharField(max_length=200)
     price      = models.CharField(max_length=50)
     quantity   = models.PositiveIntegerField(default=1)
+    # Which size was bought, snapshotted as text at checkout — deliberately NOT
+    # a FK to ProductVariant, matching `product_id`/`name`/`price` above. An
+    # order must stay readable years later even if that size is restocked,
+    # relabelled or deleted. Blank for any product without sizes.
+    variant_label = models.CharField(max_length=50, blank=True)
 
     class Meta:
         verbose_name        = 'Order Item'
         verbose_name_plural = 'Order Items'
 
+    @property
+    def display_name(self):
+        """What the customer and Maame Ama should see — "Velvet Wrap Dress — M".
+
+        Single source for this so the receipt email, tracking page, /my-orders
+        and the admin can't drift into showing the size differently (or, worse,
+        one of them not showing it at all and her shipping the wrong size).
+        """
+        return f'{self.name} — {self.variant_label}' if self.variant_label else self.name
+
     def __str__(self):
-        return f'{self.name} x{self.quantity}'
+        return f'{self.display_name} x{self.quantity}'
 
 
 class DigitalEntitlement(models.Model):
